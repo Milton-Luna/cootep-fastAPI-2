@@ -55,53 +55,92 @@ def simular_fila(agencia_id: str, servicio_id: str, inicio: date, dias: int, sem
         dia = inicio + timedelta(days=d)
         if dia.isoweekday() > 5:
             continue
-        factor_dia = 1.6 if tipo_dia(dia) == "QUINCENA" else (1.3 if dia.isoweekday() == 1 else 1.0)
         apertura = datetime.combine(dia, time(8, 0), tzinfo=ZONA_AGENCIAS)
-
-        llegadas = []
-        for hora, factor in FACTOR_HORA.items():
-            for _ in range(_poisson(rng, base * factor * factor_dia * factor_agencia)):
-                minuto = (hora - 8) * 60 + rng.uniform(0, 60)
-                tipo = "PREFERENCIAL" if rng.random() < PROPORCION_PREFERENCIAL else "GENERAL"
-                llegadas.append((minuto, tipo, str(uuid.UUID(int=rng.getrandbits(128), version=4)), rng.choice(("WEB", "MOVIL"))))
-        llegadas.sort()
-
-        libres = [0.0] * ventanillas
-        preferenciales: deque = deque()
-        generales: deque = deque()
-        i, racha = 0, 0
-        while i < len(llegadas) or preferenciales or generales:
-            ventanilla = min(range(ventanillas), key=libres.__getitem__)
-            ahora = libres[ventanilla]
-            while i < len(llegadas) and llegadas[i][0] <= ahora:
-                llegada = llegadas[i]
-                i += 1
-                if rng.random() < PROB_CANCELA:
-                    _registrar(eventos, agencia_id, servicio_id, llegada, apertura,
-                               [("SOLICITADO", 0), ("EN_ESPERA", 0.02), ("CANCELADO", rng.uniform(2, 15))])
-                    continue
-                (preferenciales if llegada[1] == "PREFERENCIAL" else generales).append(llegada)
-            if not preferenciales and not generales:
-                if i < len(llegadas):
-                    libres[ventanilla] = llegadas[i][0]
-                continue
-            if preferenciales and (racha < K or not generales):
-                llegada, racha = preferenciales.popleft(), racha + 1
-            else:
-                llegada, racha = generales.popleft(), 0
-            espera = ahora - llegada[0]
-            proximo = max(0.02, espera - 5)
-            if rng.random() < PROB_AUSENTE:
-                _registrar(eventos, agencia_id, servicio_id, llegada, apertura,
-                           [("SOLICITADO", 0), ("EN_ESPERA", 0.02), ("PROXIMO", proximo), ("LLAMADO", espera), ("AUSENTE", espera + 3)])
-                libres[ventanilla] = ahora + 3
-                continue
-            duracion = rng.lognormvariate(math.log(media_min), 0.5)
-            _registrar(eventos, agencia_id, servicio_id, llegada, apertura,
-                       [("SOLICITADO", 0), ("EN_ESPERA", 0.02), ("PROXIMO", proximo), ("LLAMADO", espera),
-                        ("EN_ATENCION", espera + 0.5), ("ATENDIDO", espera + 0.5 + duracion)])
-            libres[ventanilla] = ahora + 0.5 + duracion
+        llegadas = _llegadas(rng, base, _factor_dia(dia), factor_agencia)
+        _Jornada(rng, eventos, (agencia_id, servicio_id), apertura, ventanillas, media_min).simular(llegadas)
     return eventos
+
+
+def _factor_dia(dia: date) -> float:
+    """Las quincenas y los lunes llega más gente."""
+    return 1.6 if tipo_dia(dia) == "QUINCENA" else (1.3 if dia.isoweekday() == 1 else 1.0)
+
+
+def _llegadas(rng: random.Random, base: float, factor_dia: float, factor_agencia: float) -> list[tuple]:
+    """Llegadas del día ordenadas por minuto. El orden de las llamadas a rng fija los datos de cada semilla."""
+    llegadas = []
+    for hora, factor in FACTOR_HORA.items():
+        for _ in range(_poisson(rng, base * factor * factor_dia * factor_agencia)):
+            minuto = (hora - 8) * 60 + rng.uniform(0, 60)
+            tipo = "PREFERENCIAL" if rng.random() < PROPORCION_PREFERENCIAL else "GENERAL"
+            llegadas.append((minuto, tipo, str(uuid.UUID(int=rng.getrandbits(128), version=4)), rng.choice(("WEB", "MOVIL"))))
+    llegadas.sort()
+    return llegadas
+
+
+class _Jornada:
+    """Un día de una fila: ventanillas, una subfila preferencial y una general, y la regla K."""
+
+    def __init__(self, rng: random.Random, eventos: list[dict], fila: tuple[str, str], apertura: datetime,
+                 ventanillas: int, media_min: float) -> None:
+        self.rng = rng
+        self.eventos = eventos
+        self.fila = fila
+        self.apertura = apertura
+        self.media_min = media_min
+        self.libres = [0.0] * ventanillas
+        self.preferenciales: deque = deque()
+        self.generales: deque = deque()
+        self.racha = 0
+
+    def simular(self, llegadas: list[tuple]) -> None:
+        """La ventanilla que se libera primero atiende al siguiente; si nadie espera, aguarda la próxima llegada."""
+        i = 0
+        while i < len(llegadas) or self.preferenciales or self.generales:
+            ventanilla = min(range(len(self.libres)), key=self.libres.__getitem__)
+            ahora = self.libres[ventanilla]
+            i = self._admitir(llegadas, i, ahora)
+            if not self.preferenciales and not self.generales:
+                if i < len(llegadas):
+                    self.libres[ventanilla] = llegadas[i][0]
+                continue
+            self.libres[ventanilla] = self._atender(self._siguiente(), ahora)
+
+    def _admitir(self, llegadas: list[tuple], i: int, ahora: float) -> int:
+        """Encola a quienes ya llegaron; algunos cancelan antes de que los llamen."""
+        while i < len(llegadas) and llegadas[i][0] <= ahora:
+            llegada = llegadas[i]
+            i += 1
+            if self.rng.random() < PROB_CANCELA:
+                self._registrar(llegada, [("SOLICITADO", 0), ("EN_ESPERA", 0.02), ("CANCELADO", self.rng.uniform(2, 15))])
+                continue
+            (self.preferenciales if llegada[1] == "PREFERENCIAL" else self.generales).append(llegada)
+        return i
+
+    def _siguiente(self) -> tuple:
+        """Regla K: tras K preferenciales seguidos pasa uno general si hay espera."""
+        if self.preferenciales and (self.racha < K or not self.generales):
+            self.racha += 1
+            return self.preferenciales.popleft()
+        self.racha = 0
+        return self.generales.popleft()
+
+    def _atender(self, llegada: tuple, ahora: float) -> float:
+        """Registra la atención o la ausencia y devuelve el minuto en que la ventanilla queda libre."""
+        espera = ahora - llegada[0]
+        proximo = max(0.02, espera - 5)
+        if self.rng.random() < PROB_AUSENTE:
+            self._registrar(llegada, [("SOLICITADO", 0), ("EN_ESPERA", 0.02), ("PROXIMO", proximo), ("LLAMADO", espera),
+                                      ("AUSENTE", espera + 3)])
+            return ahora + 3
+        duracion = self.rng.lognormvariate(math.log(self.media_min), 0.5)
+        self._registrar(llegada, [("SOLICITADO", 0), ("EN_ESPERA", 0.02), ("PROXIMO", proximo), ("LLAMADO", espera),
+                                  ("EN_ATENCION", espera + 0.5), ("ATENDIDO", espera + 0.5 + duracion)])
+        return ahora + 0.5 + duracion
+
+    def _registrar(self, llegada: tuple, pasos: list[tuple[str, float]]) -> None:
+        agencia_id, servicio_id = self.fila
+        _registrar(self.eventos, agencia_id, servicio_id, llegada, self.apertura, pasos)
 
 
 def _registrar(eventos: list[dict], agencia_id: str, servicio_id: str, llegada: tuple, apertura: datetime,

@@ -51,6 +51,7 @@ y su número de muestras los omiten.
 python -m venv .venv && source .venv/Scripts/activate   # en Linux o macOS: .venv/bin/activate
 pip install -r requirements-dev.txt
 pytest
+ruff check .                                            # complejidad ciclomática máxima de 7 (ruff.toml)
 uvicorn app.main:app --reload --port 8000
 ```
 

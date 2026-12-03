@@ -123,21 +123,48 @@ def limpiar() -> None:
     etl(reconstruir=True)
 
 
-def main() -> None:
+MODOS_CON_RANGO = ("historial", "marcar-historial")
+
+
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     modos = parser.add_subparsers(dest="modo", required=True)
     for modo in ("fecha", "pendientes", "cargar", "limpiar"):
         modos.add_parser(modo)
-    modos_con_rango = ("historial", "marcar-historial")
-    for modo in modos_con_rango:
+    for modo in MODOS_CON_RANGO:
         con_rango = modos.add_parser(modo)
         con_rango.add_argument("--hoy", type=date.fromisoformat, required=True)
         con_rango.add_argument("--dias", type=int, required=True)
+    return parser
+
+
+def _con_catalogo(opciones: argparse.Namespace, ahora: datetime) -> None:
+    """Modos que leen de la entrada estándar el catálogo de la demostración."""
+    # Windows PowerShell 5.1 antepone una marca BOM al pasar archivos por tubería.
+    catalogo = CatalogoDemo.model_validate_json(sys.stdin.buffer.read().removeprefix(codecs.BOM_UTF8))
+    if opciones.modo == "historial":
+        simular(catalogo, opciones.hoy, opciones.dias)
+    elif opciones.modo == "marcar-historial":
+        marcar_historial(catalogo, opciones.hoy, opciones.dias)
+    else:
+        _imprimir_pendientes(catalogo, ahora)
+
+
+def _imprimir_pendientes(catalogo: CatalogoDemo, ahora: datetime) -> None:
+    cfg = configuracion()
+    with MongoClient(cfg.mongo_url, serverSelectionTimeoutMS=5000) as cliente:
+        hoy = ahora.date()
+        eventos = leer_eventos(cliente[cfg.mongo_db]["eventos_agencia"], hoy, hoy + timedelta(days=1))
+    print(json.dumps(selecciones_pendientes(catalogo, ahora, eventos)))
+
+
+def main() -> None:
+    parser = _parser()
     opciones = parser.parse_args()
 
     if configuracion().entorno != "desarrollo":
         raise SystemExit("Los datos de demostración solo se generan con ENTORNO=desarrollo (nunca en producción).")
-    if opciones.modo in modos_con_rango and opciones.dias <= 0:
+    if opciones.modo in MODOS_CON_RANGO and opciones.dias <= 0:
         parser.error("El historial requiere al menos un día")
     ahora = datetime.now(ZONA_AGENCIAS)
     if opciones.modo == "fecha":
@@ -147,18 +174,7 @@ def main() -> None:
     elif opciones.modo == "limpiar":
         limpiar()
     else:
-        # Windows PowerShell 5.1 antepone una marca BOM al pasar archivos por tubería.
-        catalogo = CatalogoDemo.model_validate_json(sys.stdin.buffer.read().removeprefix(codecs.BOM_UTF8))
-        if opciones.modo == "historial":
-            simular(catalogo, opciones.hoy, opciones.dias)
-        elif opciones.modo == "marcar-historial":
-            marcar_historial(catalogo, opciones.hoy, opciones.dias)
-        else:
-            cfg = configuracion()
-            with MongoClient(cfg.mongo_url, serverSelectionTimeoutMS=5000) as cliente:
-                hoy = ahora.date()
-                eventos = leer_eventos(cliente[cfg.mongo_db]["eventos_agencia"], hoy, hoy + timedelta(days=1))
-            print(json.dumps(selecciones_pendientes(catalogo, ahora, eventos)))
+        _con_catalogo(opciones, ahora)
 
 
 if __name__ == "__main__":

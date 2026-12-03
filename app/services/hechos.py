@@ -5,6 +5,7 @@ Cada evento llega como tupla compacta con tipo y actor para atribuir la atenció
 """
 
 from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import datetime
 from operator import itemgetter
 from uuid import UUID
@@ -43,53 +44,77 @@ def construir_hechos(lote: Lote, incluir_pendientes: bool = False) -> list[dict]
     hechos: list[dict] = []
     for turno_id, eventos_turno in por_turno.items():
         eventos_turno.sort(key=itemgetter(2))
-        momentos = {}
-        final = None
-        colaborador = None
-        cerrado_por_sistema = False
-        for evento in eventos_turno:
-            estado, instante = evento[1:3]
-            tipo, actor = evento[5:] if len(evento) == 7 else (None, None)
-            if tipo == "TurnoConfirmado":
-                continue
-            if tipo == CIERRE_POR_SISTEMA:
-                cerrado_por_sistema = True
-            momentos[estado] = instante
-            if estado == "EN_ESPERA":
-                colaborador = None
-            elif tipo in TIPOS_CON_RESPONSABLE:
-                colaborador = _actor_valido(actor) or colaborador
-            if estado in FINALES:
-                final = estado
+        recorrido = _recorrer(eventos_turno)
+        momentos, final = recorrido.momentos, recorrido.final
         if "SOLICITADO" not in momentos or (final is None and not incluir_pendientes):
             continue
-
-        solicitado = momentos["SOLICITADO"]
-        llamado = momentos.get("LLAMADO")
-        inicio = momentos.get("EN_ATENCION")
-        fin = momentos[final] if final else solicitado
-        espera = (llamado if llamado is not None else fin) - solicitado
-        atencion_medida = inicio is not None and final == "ATENDIDO" and not cerrado_por_sistema
-        atencion = fin - inicio if atencion_medida else 0.0  # 0 = sin medir: los promedios lo omiten
-        local = datetime.fromtimestamp(solicitado, ZONA_AGENCIAS)
-        ultimo = eventos_turno[-1]
-
-        hechos.append(
-            {
-                "turno_id": turno_id,
-                "agencia_id": agencia_id,
-                "servicio_id": servicio_id,
-                "colaborador_id": colaborador,
-                "fecha": local.date().isoformat(),
-                "franja": franja_de(local),
-                "dia_semana": local.isoweekday(),
-                "tipo_dia": tipo_dia(local.date()),
-                "tipo_atencion": ultimo[3],
-                "canal": eventos_turno[0][4],
-                "estado_final": final or "PENDIENTE",
-                "espera_seg": max(0, int(espera)),
-                "atencion_seg": max(0, int(atencion)),
-                "solicitado_en": local.strftime("%Y-%m-%d %H:%M:%S"),
-            }
-        )
+        hechos.append(_hecho(turno_id, (agencia_id, servicio_id), eventos_turno, recorrido))
     return hechos
+
+
+@dataclass
+class _Recorrido:
+    """Lo que deja recorrer en orden los eventos de un turno."""
+
+    momentos: dict[str, float] = field(default_factory=dict)
+    final: str | None = None
+    colaborador: str | None = None
+    cerrado_por_sistema: bool = False
+
+
+def _recorrer(eventos_turno: list[EventoCompacto]) -> _Recorrido:
+    """Instante de cada estado, estado final, responsable y si la atención la cerró el sistema."""
+    recorrido = _Recorrido()
+    for evento in eventos_turno:
+        estado, instante = evento[1:3]
+        tipo, actor = evento[5:] if len(evento) == 7 else (None, None)
+        if tipo == "TurnoConfirmado":
+            continue
+        if tipo == CIERRE_POR_SISTEMA:
+            recorrido.cerrado_por_sistema = True
+        recorrido.momentos[estado] = instante
+        recorrido.colaborador = _responsable(estado, tipo, actor, recorrido.colaborador)
+        if estado in FINALES:
+            recorrido.final = estado
+    return recorrido
+
+
+def _responsable(estado: str, tipo: str | None, actor: str | None, actual: str | None) -> str | None:
+    """Volver a la fila borra el responsable; llamar, atender o marcar ausente lo asigna."""
+    if estado == "EN_ESPERA":
+        return None
+    if tipo in TIPOS_CON_RESPONSABLE:
+        return _actor_valido(actor) or actual
+    return actual
+
+
+def _hecho(turno_id: str, fila: tuple[str, str], eventos_turno: list[EventoCompacto], recorrido: _Recorrido) -> dict:
+    """Un registro por turno: tiempos de espera y atención, resultado y dimensiones de la franja."""
+    agencia_id, servicio_id = fila
+    momentos, final = recorrido.momentos, recorrido.final
+    solicitado = momentos["SOLICITADO"]
+    llamado = momentos.get("LLAMADO")
+    inicio = momentos.get("EN_ATENCION")
+    fin = momentos[final] if final else solicitado
+    espera = (llamado if llamado is not None else fin) - solicitado
+    atencion_medida = inicio is not None and final == "ATENDIDO" and not recorrido.cerrado_por_sistema
+    atencion = fin - inicio if atencion_medida else 0.0  # 0 = sin medir: los promedios lo omiten
+    local = datetime.fromtimestamp(solicitado, ZONA_AGENCIAS)
+    ultimo = eventos_turno[-1]
+
+    return {
+        "turno_id": turno_id,
+        "agencia_id": agencia_id,
+        "servicio_id": servicio_id,
+        "colaborador_id": recorrido.colaborador,
+        "fecha": local.date().isoformat(),
+        "franja": franja_de(local),
+        "dia_semana": local.isoweekday(),
+        "tipo_dia": tipo_dia(local.date()),
+        "tipo_atencion": ultimo[3],
+        "canal": eventos_turno[0][4],
+        "estado_final": final or "PENDIENTE",
+        "espera_seg": max(0, int(espera)),
+        "atencion_seg": max(0, int(atencion)),
+        "solicitado_en": local.strftime("%Y-%m-%d %H:%M:%S"),
+    }
