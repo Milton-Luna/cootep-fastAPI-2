@@ -1,0 +1,10 @@
+# Revisión de calidad con ruff: complejidad ciclomática máxima de 7 por función,
+# la misma regla que ESLint aplica en el backend principal, la web y el móvil.
+#   ruff check .
+target-version = "py312"
+
+[lint]
+select = ["C901"]
+
+[lint.mccabe]
+max-complexity = 7
